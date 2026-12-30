@@ -1,8 +1,9 @@
 # minipaas
 
 Um PaaS de bolso em Go: você aponta um repositório Git e ele gera a imagem,
-sobe o container e configura o proxy. Quase só biblioteca padrão (a única
-dependência é `golang.org/x/term`, para ler senhas sem eco); `git` e
+sobe o container e configura o proxy. Quase só biblioteca padrão (as únicas
+dependências são `golang.org/x/term`, para ler senhas sem eco, e
+`golang.org/x/crypto`, para os certificados Let's Encrypt); `git` e
 `docker` são chamados pela linha de comando.
 
 ## Requisitos
@@ -144,8 +145,99 @@ token, o `git` usa as credenciais que a própria máquina tiver.
 
 ## Em uma VPS
 
-A API de controle manda no Docker e entrega segredos. Duas formas de
-usá-la a partir da sua máquina:
+O mesmo binário é servidor e cliente. Na VPS roda o `minipaas server`;
+os comandos podem ser dados de dentro dela (por SSH) ou da sua máquina.
+
+### 1. Gerar o binário Linux
+
+```powershell
+.\build.ps1        # gera minipaas.exe e dist/minipaas-linux-{amd64,arm64}
+```
+
+Ou à mão: `$env:GOOS="linux"; $env:GOARCH="amd64"; $env:CGO_ENABLED="0"; go build -o dist/minipaas-linux-amd64 .`
+
+### 2. Instalar na VPS
+
+A VPS precisa de Docker e Git (`apt install docker.io git`).
+
+```sh
+scp dist/minipaas-linux-amd64 root@SUA_VPS:/usr/local/bin/minipaas
+scp deploy/minipaas.service  root@SUA_VPS:/etc/systemd/system/
+scp deploy/env.example       root@SUA_VPS:/etc/minipaas/env     # crie /etc/minipaas antes
+
+# na VPS
+chmod +x /usr/local/bin/minipaas
+chmod 600 /etc/minipaas/env && nano /etc/minipaas/env   # domínio base e e-mail
+systemctl daemon-reload && systemctl enable --now minipaas
+journalctl -u minipaas -f
+```
+
+O serviço guarda o estado em `/var/lib/minipaas` e a chave mestra em
+`/etc/minipaas/master.key` (faça uma cópia dela).
+
+### 3. DNS
+
+Aponte um registro A curinga `*.apps.exemplo.com` para o IP da VPS. Cada
+app responde em `https://<nome>.apps.exemplo.com`.
+
+### 4. HTTPS: dois cenários
+
+**minipaas na borda (o que a unit do systemd faz).** Ele escuta em 80 e
+443 e emite certificados Let's Encrypt sozinho, no primeiro acesso a
+cada endereço:
+
+```sh
+minipaas server -proxy :80 -https :443 -domain apps.exemplo.com -acme-email voce@exemplo.com
+```
+
+- A porta 80 só responde ao desafio do Let's Encrypt e redireciona para HTTPS.
+- Só são emitidos certificados para endereços de apps que estão no ar.
+- Use `-acme-staging` nos primeiros testes: o Let's Encrypt de produção
+  limita emissões por domínio, o de testes não (mas o certificado não é
+  confiável no navegador).
+- As portas 80 e 443 precisam estar liberadas no firewall da VPS.
+
+**Atrás de nginx, Caddy ou túnel (Cloudflare Tunnel etc.).** Quem já
+tem um proxy na frente deixa o minipaas em HTTP local e termina o HTTPS
+no outro proxy:
+
+```sh
+minipaas server -proxy 127.0.0.1:8080 -domain apps.exemplo.com -trust-proxy
+```
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name *.apps.exemplo.com loja.com.br;
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+    }
+}
+```
+
+O essencial é repassar o `Host` original: é por ele que o minipaas
+escolhe o app. `-trust-proxy` faz os apps receberem o IP e o protocolo
+reais do visitante; não use essa opção com o minipaas exposto direto.
+
+### 5. Domínios próprios
+
+```sh
+minipaas domain add loja www.loja.com.br
+minipaas domain list loja
+minipaas domain rm loja www.loja.com.br
+```
+
+Crie no DNS do domínio um registro A (ou CNAME) para a VPS. O comando
+avisa se o domínio ainda não resolve. No modo borda, o certificado sai
+sozinho no primeiro acesso.
+
+### 6. Dar comandos da sua máquina
 
 **Túnel SSH (recomendado):** a API continua em `127.0.0.1` na VPS.
 
@@ -154,21 +246,11 @@ ssh -N -L 8081:127.0.0.1:8081 usuario@sua-vps     # deixe aberto
 ./minipaas.exe apps                               # fala com a VPS pelo túnel
 ```
 
-**API exposta com TLS e token:**
-
-```sh
-# na VPS
-MINIPAAS_TOKEN=<token longo> minipaas server -api 0.0.0.0:8443 \
-    -proxy 0.0.0.0:80 -domain apps.exemplo.com \
-    -tls-cert cert.pem -tls-key key.pem
-
-# na sua máquina
-MINIPAAS_API=https://paas.exemplo.com:8443 MINIPAAS_TOKEN=<token> minipaas apps
-```
-
-Fora do loopback o servidor se recusa a iniciar sem `MINIPAAS_TOKEN`
-(mínimo 24 caracteres) e avisa se estiver sem TLS. Aponte um DNS curinga
-`*.apps.exemplo.com` para a VPS para os apps responderem.
+**API exposta com TLS e token:** inicie com `-api 0.0.0.0:8443 -tls-cert
+cert.pem -tls-key key.pem` e defina `MINIPAAS_TOKEN` em `/etc/minipaas/env`.
+Na sua máquina: `MINIPAAS_API=https://paas.exemplo.com:8443` e o mesmo
+`MINIPAAS_TOKEN`. Fora do loopback o servidor se recusa a iniciar sem
+token (mínimo 24 caracteres) e avisa se estiver sem TLS.
 
 ## O contrato com o app
 
@@ -206,6 +288,8 @@ Se qualquer passo falhar, a versão anterior continua no ar.
 |---------------------------|----------------------------------------------------|
 | `main.go`                 | CLI (cliente da API)                               |
 | `server.go`               | sobe API + proxy, reconcilia o estado ao iniciar   |
+| `deploy/`                 | unit do systemd e exemplo de configuração da VPS   |
+| `build.ps1`               | gera os binários Windows e Linux                   |
 | `internal/deploy`         | o pipeline de deploy                               |
 | `internal/builder`        | detecção de stack e geração de Dockerfile          |
 | `internal/docker`         | casca sobre a CLI do Docker                        |
@@ -225,7 +309,6 @@ Se qualquer passo falhar, a versão anterior continua no ar.
 
 ## Ideias para evoluir
 
-- HTTPS automático (Let's Encrypt) e domínios customizados
 - webhook do GitHub para deploy a cada push
 - limites de CPU/memória e mais de uma réplica por app
 - backup agendado dos volumes e bancos de dados gerenciados

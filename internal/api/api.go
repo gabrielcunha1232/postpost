@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"mime"
+	"net"
 	"net/http"
 	"sort"
 	"strconv"
@@ -24,11 +25,12 @@ const (
 )
 
 type Server struct {
-	Store    *store.Store
-	Deployer *deploy.Deployer
-	Secrets  *secrets.Box
-	Token    string
-	AppURL   func(name string) string
+	Store     *store.Store
+	Deployer  *deploy.Deployer
+	Secrets   *secrets.Box
+	Token     string
+	AppURL    func(name string) string
+	DomainURL func(domain string) string
 
 	LockFile string
 	OnUnlock func()
@@ -67,6 +69,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/apps/{name}/env", s.envChange)
 	mux.HandleFunc("POST /api/apps/{name}/git-auth", s.gitAuthSet)
 	mux.HandleFunc("DELETE /api/apps/{name}/git-auth", s.gitAuthRemove)
+	mux.HandleFunc("GET /api/apps/{name}/domains", s.domainList)
+	mux.HandleFunc("POST /api/apps/{name}/domains", s.domainAdd)
+	mux.HandleFunc("DELETE /api/apps/{name}/domains", s.domainRemove)
 	mux.HandleFunc("GET /api/apps/{name}/volumes", s.volumeList)
 	mux.HandleFunc("POST /api/apps/{name}/volumes", s.volumeAdd)
 	mux.HandleFunc("DELETE /api/apps/{name}/volumes", s.volumeRemove)
@@ -348,6 +353,57 @@ func (s *Server) remove(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 	default:
 		writeJSON(w, RemoveResult{VolumesKept: kept})
+	}
+}
+
+type DomainResult struct {
+	Domain   string   `json:"domain"`
+	URL      string   `json:"url"`
+	Resolves []string `json:"resolves"`
+}
+
+func (s *Server) domainList(w http.ResponseWriter, r *http.Request) {
+	domains, err := s.Deployer.Domains(r.PathValue("name"))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusNotFound)
+		return
+	}
+	if domains == nil {
+		domains = []string{}
+	}
+	writeJSON(w, domains)
+}
+
+func (s *Server) domainAdd(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Domain string `json:"domain"`
+	}
+	if !decode(w, r, &req) {
+		return
+	}
+	domain, err := s.Deployer.AddDomain(r.PathValue("name"), req.Domain)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	defer cancel()
+	addrs, _ := net.DefaultResolver.LookupHost(ctx, domain)
+	if addrs == nil {
+		addrs = []string{}
+	}
+	writeJSON(w, DomainResult{Domain: domain, URL: s.DomainURL(domain), Resolves: addrs})
+}
+
+func (s *Server) domainRemove(w http.ResponseWriter, r *http.Request) {
+	err := s.Deployer.RemoveDomain(r.PathValue("name"), r.URL.Query().Get("domain"))
+	switch {
+	case errors.Is(err, deploy.ErrNotFound):
+		http.Error(w, err.Error(), http.StatusNotFound)
+	case err != nil:
+		http.Error(w, err.Error(), http.StatusBadRequest)
+	default:
+		w.WriteHeader(http.StatusNoContent)
 	}
 }
 

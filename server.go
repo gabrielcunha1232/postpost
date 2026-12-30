@@ -11,7 +11,11 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"syscall"
 	"time"
+
+	"golang.org/x/crypto/acme"
+	"golang.org/x/crypto/acme/autocert"
 
 	"minipaas/internal/api"
 	"minipaas/internal/deploy"
@@ -55,6 +59,10 @@ func runServer(args []string) error {
 	dataDir := fs.String("data", defaultDataDir(), "diretório de estado (repos clonados, apps.json)")
 	keyFile := fs.String("key-file", defaultKeyFile(), "arquivo da chave mestra que cifra as variáveis de ambiente")
 	locked := fs.Bool("locked", false, "modo travado: sem chave em disco; destrave com \"minipaas unlock\" a cada início")
+	httpsAddr := fs.String("https", "", "endereço HTTPS dos apps (ex.: :443); liga certificados automáticos Let's Encrypt")
+	acmeEmail := fs.String("acme-email", "", "e-mail de contato da conta Let's Encrypt (avisos de expiração)")
+	acmeStaging := fs.Bool("acme-staging", false, "usa o ambiente de testes do Let's Encrypt (sem limite de emissão, certificado não confiável)")
+	trustProxy := fs.Bool("trust-proxy", false, "confia nos cabeçalhos X-Forwarded-* recebidos; use só atrás de nginx, Caddy ou túnel")
 	tlsCert := fs.String("tls-cert", "", "certificado TLS da API (PEM)")
 	tlsKey := fs.String("tls-key", "", "chave privada TLS da API (PEM)")
 	fs.Parse(args)
@@ -75,7 +83,7 @@ func runServer(args []string) error {
 		}
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	if err := docker.Ping(ctx); err != nil {
@@ -119,8 +127,8 @@ func runServer(args []string) error {
 		}
 	}
 
-	px := proxy.New(*domain)
-	dp := &deploy.Deployer{Store: st, Proxy: px, Secrets: box, DataDir: *dataDir}
+	px := proxy.New(*domain, *trustProxy)
+	dp := &deploy.Deployer{Store: st, Proxy: px, Secrets: box, DataDir: *dataDir, BaseDomain: *domain}
 	dp.MigrateLegacy(logf)
 
 	dp.Reconcile(ctx, func(f string, a ...any) { log.Printf("reconcile: "+f, a...) })
@@ -129,14 +137,27 @@ func runServer(args []string) error {
 	if err != nil {
 		return fmt.Errorf("endereço do proxy inválido: %w", err)
 	}
-	appURL := func(name string) string {
-		if proxyPort == "80" {
-			return fmt.Sprintf("http://%s.%s", name, *domain)
+	publicScheme, publicPort := "http", proxyPort
+	if *httpsAddr != "" {
+		publicScheme = "https"
+		if _, publicPort, err = net.SplitHostPort(*httpsAddr); err != nil {
+			return fmt.Errorf("endereço HTTPS inválido: %w", err)
 		}
-		return fmt.Sprintf("http://%s.%s:%s", name, *domain, proxyPort)
+	}
+	hostURL := func(host string) string {
+		if (publicScheme == "http" && publicPort == "80") || (publicScheme == "https" && publicPort == "443") {
+			return publicScheme + "://" + host
+		}
+		return publicScheme + "://" + net.JoinHostPort(host, publicPort)
+	}
+	appURL := func(name string) string {
+		if app, ok := st.Get(name); ok && len(app.Domains) > 0 {
+			return hostURL(app.Domains[0])
+		}
+		return hostURL(name + "." + *domain)
 	}
 	apiSrv := &api.Server{
-		Store: st, Deployer: dp, Secrets: box, Token: token, AppURL: appURL,
+		Store: st, Deployer: dp, Secrets: box, Token: token, AppURL: appURL, DomainURL: hostURL,
 		LockFile: apiLockFile,
 		OnUnlock: func() {
 			log.Print("servidor destravado")
@@ -147,7 +168,27 @@ func runServer(args []string) error {
 	apiHTTP := &http.Server{Addr: *apiAddr, Handler: apiSrv.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	proxyHTTP := &http.Server{Addr: *proxyAddr, Handler: px, ReadHeaderTimeout: 10 * time.Second}
 
-	errc := make(chan error, 2)
+	var httpsHTTP *http.Server
+	if *httpsAddr != "" {
+		certs := &autocert.Manager{
+			Prompt: autocert.AcceptTOS,
+			Cache:  autocert.DirCache(filepath.Join(*dataDir, "certs")),
+			Email:  *acmeEmail,
+			HostPolicy: func(_ context.Context, host string) error {
+				if px.Serves(host) {
+					return nil
+				}
+				return fmt.Errorf("minipaas: %q não é o endereço de nenhum app no ar", host)
+			},
+		}
+		if *acmeStaging {
+			certs.Client = &acme.Client{DirectoryURL: "https://acme-staging-v02.api.letsencrypt.org/directory"}
+		}
+		httpsHTTP = &http.Server{Addr: *httpsAddr, Handler: px, TLSConfig: certs.TLSConfig(), ReadHeaderTimeout: 10 * time.Second}
+		proxyHTTP.Handler = certs.HTTPHandler(px.RedirectHTTPS(publicPort))
+	}
+
+	errc := make(chan error, 3)
 	serve := func(s *http.Server, run func() error) {
 		go func() {
 			if err := run(); !errors.Is(err, http.ErrServerClosed) {
@@ -163,9 +204,17 @@ func runServer(args []string) error {
 		serve(apiHTTP, apiHTTP.ListenAndServe)
 	}
 	serve(proxyHTTP, proxyHTTP.ListenAndServe)
+	if httpsHTTP != nil {
+		serve(httpsHTTP, func() error { return httpsHTTP.ListenAndServeTLS("", "") })
+		mode := "Let's Encrypt"
+		if *acmeStaging {
+			mode = "Let's Encrypt STAGING (certificados de teste, não confiáveis)"
+		}
+		log.Printf("HTTPS em %s — certificados automáticos via %s; %s só atende o desafio ACME e redireciona", *httpsAddr, mode, *proxyAddr)
+	}
 
 	log.Printf("API   em %s://%s", scheme, *apiAddr)
-	log.Printf("proxy em http://%s  (apps em http://<nome>.%s:%s)", *proxyAddr, *domain, proxyPort)
+	log.Printf("proxy em http://%s  (apps em %s)", *proxyAddr, hostURL("<nome>."+*domain))
 
 	select {
 	case err := <-errc:
@@ -177,5 +226,8 @@ func runServer(args []string) error {
 	defer cancel()
 	_ = apiHTTP.Shutdown(shutCtx)
 	_ = proxyHTTP.Shutdown(shutCtx)
+	if httpsHTTP != nil {
+		_ = httpsHTTP.Shutdown(shutCtx)
+	}
 	return nil
 }

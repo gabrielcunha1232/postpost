@@ -12,14 +12,21 @@ import (
 )
 
 type Proxy struct {
-	domain string
+	domain     string
+	trustProxy bool
 
-	mu     sync.RWMutex
-	routes map[string]*httputil.ReverseProxy
+	mu      sync.RWMutex
+	routes  map[string]*httputil.ReverseProxy
+	domains map[string]string
 }
 
-func New(domain string) *Proxy {
-	return &Proxy{domain: strings.ToLower(domain), routes: map[string]*httputil.ReverseProxy{}}
+func New(domain string, trustProxy bool) *Proxy {
+	return &Proxy{
+		domain:     strings.ToLower(domain),
+		trustProxy: trustProxy,
+		routes:     map[string]*httputil.ReverseProxy{},
+		domains:    map[string]string{},
+	}
 }
 
 func (p *Proxy) Set(app string, hostPort int) {
@@ -27,7 +34,17 @@ func (p *Proxy) Set(app string, hostPort int) {
 	rp := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(target)
+			if p.trustProxy {
+				pr.Out.Header["X-Forwarded-For"] = pr.In.Header["X-Forwarded-For"]
+			}
 			pr.SetXForwarded()
+			if p.trustProxy {
+				for _, h := range []string{"X-Forwarded-Proto", "X-Forwarded-Host"} {
+					if v := pr.In.Header.Get(h); v != "" {
+						pr.Out.Header.Set(h, v)
+					}
+				}
+			}
 			pr.Out.Host = pr.In.Host
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
@@ -39,32 +56,81 @@ func (p *Proxy) Set(app string, hostPort int) {
 	p.mu.Unlock()
 }
 
-func (p *Proxy) Remove(app string) {
+func (p *Proxy) SetDomains(app string, domains []string) {
 	p.mu.Lock()
-	delete(p.routes, app)
-	p.mu.Unlock()
+	defer p.mu.Unlock()
+	for host, owner := range p.domains {
+		if owner == app {
+			delete(p.domains, host)
+		}
+	}
+	for _, d := range domains {
+		p.domains[NormalizeHost(d)] = app
+	}
 }
 
-func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	host := r.Host
+func (p *Proxy) Remove(app string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.routes, app)
+	for host, owner := range p.domains {
+		if owner == app {
+			delete(p.domains, host)
+		}
+	}
+}
+
+func NormalizeHost(host string) string {
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
 	}
-	host = strings.ToLower(host)
+	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+}
 
-	app, isSub := strings.CutSuffix(host, "."+p.domain)
-	if !isSub {
-		p.index(w)
-		return
-	}
+func (p *Proxy) lookup(host string) (app string, rp *httputil.ReverseProxy) {
+	host = NormalizeHost(host)
 	p.mu.RLock()
-	rp := p.routes[app]
-	p.mu.RUnlock()
-	if rp == nil {
-		http.Error(w, fmt.Sprintf("minipaas: nenhum app chamado %q", app), http.StatusNotFound)
-		return
+	defer p.mu.RUnlock()
+	app, ok := p.domains[host]
+	if !ok {
+		if app, ok = strings.CutSuffix(host, "."+p.domain); !ok || strings.Contains(app, ".") {
+			return "", nil
+		}
 	}
-	rp.ServeHTTP(w, r)
+	return app, p.routes[app]
+}
+
+func (p *Proxy) Serves(host string) bool {
+	_, rp := p.lookup(host)
+	return rp != nil
+}
+
+func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	app, rp := p.lookup(r.Host)
+	switch {
+	case rp != nil:
+		rp.ServeHTTP(w, r)
+	case app != "":
+		http.Error(w, fmt.Sprintf("minipaas: o app %q não está no ar", app), http.StatusNotFound)
+	case NormalizeHost(r.Host) == p.domain:
+		p.index(w)
+	default:
+		http.Error(w, "minipaas: nenhum app responde por este endereço", http.StatusNotFound)
+	}
+}
+
+func (p *Proxy) RedirectHTTPS(httpsPort string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !p.Serves(r.Host) {
+			p.ServeHTTP(w, r)
+			return
+		}
+		host := NormalizeHost(r.Host)
+		if httpsPort != "" && httpsPort != "443" {
+			host = net.JoinHostPort(host, httpsPort)
+		}
+		http.Redirect(w, r, "https://"+host+r.URL.RequestURI(), http.StatusPermanentRedirect)
+	})
 }
 
 func (p *Proxy) index(w http.ResponseWriter) {

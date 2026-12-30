@@ -21,10 +21,13 @@ import (
 	"minipaas/internal/envfile"
 )
 
+var version = "dev"
+
 const usage = `minipaas — mini PaaS
 
 Uso:
   minipaas server [-api addr] [-proxy addr] [-domain d] [-data dir]
+                  [-https addr [-acme-email e] [-acme-staging]] [-trust-proxy]
                   [-key-file arq | -locked] [-tls-cert arq -tls-key arq]
   minipaas deploy [-branch b] [-port n] [-no-env-check] <nome> [repo]
   minipaas apps
@@ -36,6 +39,11 @@ Variáveis de ambiente dos apps (guardadas cifradas no servidor):
   minipaas env set <nome> CHAVE[=valor]...   sem "=valor", pergunta sem mostrar na tela
   minipaas env import <nome> <arquivo .env>
   minipaas env unset <nome> CHAVE...
+
+Domínios próprios (além de <nome>.<domínio base>):
+  minipaas domain add <nome> <domínio>       ex.: minipaas domain add loja www.loja.com.br
+  minipaas domain list <nome>
+  minipaas domain rm <nome> <domínio>
 
 Volumes (diretórios do container que sobrevivem a deploys):
   minipaas volume add <nome> <caminho>       ex.: minipaas volume add meuapp /app/data
@@ -76,6 +84,10 @@ func main() {
 		err = cmdEnv(args)
 	case "git-auth":
 		err = cmdGitAuth(args)
+	case "domain", "domains":
+		err = cmdDomain(args)
+	case "version":
+		fmt.Println("minipaas", version)
 	case "volume", "volumes":
 		err = cmdVolume(args)
 	case "unlock":
@@ -475,6 +487,66 @@ func cmdRm(args []string) error {
 		fmt.Printf("Se recriar o app %q com \"volume add\" nos mesmos caminhos, os dados voltam. Para apagar de vez: docker volume rm <nome>\n", name)
 	}
 	return nil
+}
+
+func cmdDomain(args []string) error {
+	const use = "uso: minipaas domain <add|list|rm> <nome> [domínio]"
+	if len(args) < 2 {
+		return errors.New(use)
+	}
+	switch sub, name, rest := args[0], args[1], args[2:]; sub {
+	case "add":
+		if len(rest) != 1 {
+			return errors.New("uso: minipaas domain add <nome> <domínio>")
+		}
+		resp, err := call("POST", appPath(name, "/domains"), map[string]string{"domain": rest[0]})
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		var res api.DomainResult
+		if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+			return err
+		}
+		fmt.Printf("%s agora também responde em %s\n", name, res.URL)
+		if len(res.Resolves) == 0 {
+			fmt.Printf("ATENÇÃO: %s ainda não resolve no DNS. Crie um registro A (ou CNAME) apontando para o IP do servidor.\n", res.Domain)
+		} else {
+			fmt.Printf("DNS de %s aponta para %s — confira se é o IP do servidor.\n", res.Domain, strings.Join(res.Resolves, ", "))
+		}
+		return nil
+
+	case "list", "ls":
+		resp, err := call("GET", appPath(name, "/domains"), nil)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		var domains []string
+		if err := json.NewDecoder(resp.Body).Decode(&domains); err != nil {
+			return err
+		}
+		if len(domains) == 0 {
+			fmt.Printf("%s não tem domínios próprios\n", name)
+		}
+		for _, d := range domains {
+			fmt.Println(d)
+		}
+		return nil
+
+	case "rm":
+		if len(rest) != 1 {
+			return errors.New("uso: minipaas domain rm <nome> <domínio>")
+		}
+		resp, err := call("DELETE", appPath(name, "/domains?"+url.Values{"domain": {rest[0]}}.Encode()), nil)
+		if err != nil {
+			return err
+		}
+		resp.Body.Close()
+		fmt.Printf("%s não responde mais em %s\n", name, rest[0])
+		return nil
+	}
+	return errors.New(use)
 }
 
 func cmdVolume(args []string) error {

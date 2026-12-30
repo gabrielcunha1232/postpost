@@ -1,0 +1,24 @@
+[Unit]
+Description=minipaas
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=simple
+User=root
+EnvironmentFile=-/etc/minipaas/env
+ExecStart=/usr/local/bin/minipaas server \
+    -data /var/lib/minipaas \
+    -key-file /etc/minipaas/master.key \
+    -api 127.0.0.1:8081 \
+    -proxy :80 \
+    -https :443 \
+    -domain ${MINIPAAS_DOMAIN} \
+    -acme-email ${MINIPAAS_ACME_EMAIL}
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target

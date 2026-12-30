@@ -23,6 +23,7 @@ type App struct {
 	EnvEnc        string            `json:"env_enc,omitempty"`
 	LegacyEnv     map[string]string `json:"env,omitempty"`
 	GitAuthEnc    string            `json:"git_auth_enc,omitempty"`
+	Domains       []string          `json:"domains,omitempty"`
 	Volumes       []Volume          `json:"volumes,omitempty"`
 	Kind          string            `json:"kind,omitempty"`
 	Image         string            `json:"image,omitempty"`

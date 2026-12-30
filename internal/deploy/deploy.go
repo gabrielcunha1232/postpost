@@ -50,9 +50,11 @@ type Deployer struct {
 	Proxy         *proxy.Proxy
 	Secrets       *secrets.Box
 	DataDir       string
+	BaseDomain    string
 	HealthTimeout time.Duration
 
-	locks sync.Map
+	locks    sync.Map
+	domainMu sync.Mutex
 }
 
 func ValidName(name string) bool { return nameRe.MatchString(name) }
@@ -719,8 +721,96 @@ func (d *Deployer) Remove(ctx context.Context, name string, deleteVolumes bool) 
 	return kept, d.Store.Delete(name)
 }
 
+var domainRe = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$`)
+
+func (d *Deployer) cleanDomain(domain string) (string, error) {
+	raw := strings.TrimSpace(domain)
+	domain = strings.TrimSuffix(strings.ToLower(raw), ".")
+	if len(domain) > 253 || !domainRe.MatchString(domain) {
+		return "", fmt.Errorf("domínio inválido %q: use algo como loja.com.br, sem http://, porta nem caminho", raw)
+	}
+	if base := strings.ToLower(d.BaseDomain); domain == base || strings.HasSuffix(domain, "."+base) {
+		return "", fmt.Errorf("%s fica dentro do domínio base %s, que o minipaas já distribui como <app>.%s", domain, base, base)
+	}
+	return domain, nil
+}
+
+func (d *Deployer) Domains(name string) ([]string, error) {
+	app, found := d.Store.Get(name)
+	if !found {
+		return nil, ErrNotFound
+	}
+	return app.Domains, nil
+}
+
+func (d *Deployer) AddDomain(name, domain string) (string, error) {
+	if !ValidName(name) {
+		return "", fmt.Errorf("nome de app inválido: %q", name)
+	}
+	domain, err := d.cleanDomain(domain)
+	if err != nil {
+		return "", err
+	}
+	d.domainMu.Lock()
+	defer d.domainMu.Unlock()
+	for _, other := range d.Store.List() {
+		for _, existing := range other.Domains {
+			if existing == domain {
+				if other.Name == name {
+					return "", fmt.Errorf("%s já tem o domínio %s", name, domain)
+				}
+				return "", fmt.Errorf("o domínio %s já pertence ao app %s", domain, other.Name)
+			}
+		}
+	}
+	unlock, ok := d.lock(name)
+	if !ok {
+		return "", fmt.Errorf("há um deploy de %q em andamento", name)
+	}
+	defer unlock()
+	app, found := d.Store.Get(name)
+	if !found {
+		app = store.App{Name: name, Status: "new"}
+	}
+	app.Domains = append(append([]string{}, app.Domains...), domain)
+	if err := d.Store.Put(app); err != nil {
+		return "", err
+	}
+	d.Proxy.SetDomains(name, app.Domains)
+	return domain, nil
+}
+
+func (d *Deployer) RemoveDomain(name, domain string) error {
+	domain = proxy.NormalizeHost(domain)
+	unlock, ok := d.lock(name)
+	if !ok {
+		return fmt.Errorf("há um deploy de %q em andamento", name)
+	}
+	defer unlock()
+	app, found := d.Store.Get(name)
+	if !found {
+		return ErrNotFound
+	}
+	var kept []string
+	for _, existing := range app.Domains {
+		if existing != domain {
+			kept = append(kept, existing)
+		}
+	}
+	if len(kept) == len(app.Domains) {
+		return fmt.Errorf("%s não tem o domínio %s", name, domain)
+	}
+	app.Domains = kept
+	if err := d.Store.Put(app); err != nil {
+		return err
+	}
+	d.Proxy.SetDomains(name, app.Domains)
+	return nil
+}
+
 func (d *Deployer) Reconcile(ctx context.Context, logf func(string, ...any)) {
 	for _, app := range d.Store.List() {
+		d.Proxy.SetDomains(app.Name, app.Domains)
 		if app.ContainerID == "" {
 			continue
 		}
