@@ -2,10 +2,10 @@ package api
 
 import (
 	"context"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"mime"
 	"net"
 	"net/http"
@@ -13,10 +13,14 @@ import (
 	"strconv"
 	"time"
 
+	"minipaas/internal/backup"
+	"minipaas/internal/dbs"
 	"minipaas/internal/deploy"
 	"minipaas/internal/docker"
+	"minipaas/internal/rotate"
 	"minipaas/internal/secrets"
 	"minipaas/internal/store"
+	"minipaas/internal/users"
 )
 
 const (
@@ -25,12 +29,18 @@ const (
 )
 
 type Server struct {
-	Store     *store.Store
-	Deployer  *deploy.Deployer
-	Secrets   *secrets.Box
-	Token     string
-	AppURL    func(name string) string
-	DomainURL func(domain string) string
+	Store      *store.Store
+	Deployer   *deploy.Deployer
+	Secrets    *secrets.Box
+	Token      string
+	AppURL     func(name string) string
+	DomainURL  func(domain string) string
+	AppForHost func(host string) string
+	OwnPorts   map[int]string
+	DBs        *dbs.Manager
+	Backups    *backup.Manager
+	Users      *users.Manager
+	Rotator    *rotate.Rotator
 
 	LockFile string
 	OnUnlock func()
@@ -38,8 +48,10 @@ type Server struct {
 
 type AppView struct {
 	store.App
-	URL      string `json:"url"`
-	HasToken bool   `json:"has_git_token"`
+	URL          string `json:"url"`
+	HasToken     bool   `json:"has_git_token"`
+	HasWebhook   bool   `json:"has_webhook"`
+	HasDeployKey bool   `json:"has_deploy_key"`
 }
 
 type EnvVar struct {
@@ -77,6 +89,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/apps/{name}/volumes", s.volumeRemove)
 	mux.HandleFunc("GET /api/apps/{name}/logs", s.logs)
 	mux.HandleFunc("DELETE /api/apps/{name}", s.remove)
+	s.extraRoutes(mux)
+	s.dataRoutes(mux)
+	s.adminRoutes(mux)
 	return s.guard(mux)
 }
 
@@ -92,14 +107,16 @@ func (s *Server) guard(next http.Handler) http.Handler {
 				return
 			}
 		}
-		if s.Token != "" {
-			got := r.Header.Get("Authorization")
-			want := "Bearer " + s.Token
-			if subtle.ConstantTimeCompare([]byte(got), []byte(want)) != 1 {
-				http.Error(w, "token ausente ou inválido (MINIPAAS_TOKEN)", http.StatusUnauthorized)
-				return
-			}
+		id, ok := s.identify(r)
+		if !ok {
+			http.Error(w, "token ausente ou inválido (MINIPAAS_TOKEN)", http.StatusUnauthorized)
+			return
 		}
+		if need := requiredRole(r); users.Rank(id.Role) < users.Rank(need) {
+			http.Error(w, fmt.Sprintf("o papel %s de %s não permite esta operação: precisa de %s", id.Role, id.Name, need), http.StatusForbidden)
+			return
+		}
+		r = withIdentity(r, id)
 
 		w.Header().Set("Cache-Control", "no-store")
 		next.ServeHTTP(w, r)
@@ -107,9 +124,9 @@ func (s *Server) guard(next http.Handler) http.Handler {
 }
 
 func (s *Server) view(a store.App) AppView {
-	hasToken := a.GitAuthEnc != ""
-	a.EnvEnc, a.LegacyEnv, a.GitAuthEnc = "", nil, ""
-	return AppView{App: a, URL: s.AppURL(a.Name), HasToken: hasToken}
+	hasToken, hasHook, hasKey := a.GitAuthEnc != "", a.WebhookEnc != "", a.DeployKeyEnc != ""
+	a.EnvEnc, a.LegacyEnv, a.GitAuthEnc, a.WebhookEnc, a.DeployKeyEnc = "", nil, "", "", ""
+	return AppView{App: a, URL: s.AppURL(a.Name), HasToken: hasToken, HasWebhook: hasHook, HasDeployKey: hasKey}
 }
 
 func writeJSON(w http.ResponseWriter, v any) {
@@ -224,7 +241,11 @@ func (s *Server) deploy(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := longCtx(r)
 	defer cancel()
 
-	out := newStream(w)
+	var out io.Writer = newStream(w)
+	if f := s.openDeployLog(req.Name); f != nil {
+		defer f.Close()
+		out = io.MultiWriter(out, f)
+	}
 	if err := s.Deployer.Deploy(ctx, out, req); err != nil {
 		fmt.Fprintf(out, "\n%s%v\n", MarkError, err)
 		return
@@ -337,7 +358,12 @@ func (s *Server) logs(w http.ResponseWriter, r *http.Request) {
 	}
 	follow := r.URL.Query().Get("follow") == "1"
 
-	_ = docker.Logs(r.Context(), newStream(w), a.ContainerID, tail, follow)
+	container, err := replicaContainer(a, r)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	_ = docker.Logs(r.Context(), newStream(w), container, tail, follow)
 }
 
 type RemoveResult struct {

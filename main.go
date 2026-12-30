@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 
@@ -31,7 +32,13 @@ Uso:
                   [-key-file arq | -locked] [-tls-cert arq -tls-key arq]
   minipaas deploy [-branch b] [-port n] [-no-env-check] <nome> [repo]
   minipaas apps
-  minipaas logs [-f] [-tail n] <nome>
+  minipaas logs [-f] [-tail n] [-replica n] [-deploy] <nome>   -deploy mostra o log do último deploy
+  minipaas releases <nome>                   versões guardadas
+  minipaas rollback <nome> [versão]          volta para a versão anterior (ou a indicada)
+  minipaas limits [-memory 512m] [-cpus 0.5] <nome>
+  minipaas scale <nome> <réplicas>
+  minipaas ports                             portas abertas no servidor
+  minipaas webhook <enable|disable> <nome>   deploy automático a cada push no GitHub
   minipaas rm [-volumes] <nome>              -volumes apaga também os dados
 
 Variáveis de ambiente dos apps (guardadas cifradas no servidor):
@@ -50,9 +57,33 @@ Volumes (diretórios do container que sobrevivem a deploys):
   minipaas volume list <nome>
   minipaas volume rm [-delete-data] <nome> <caminho>
 
+Administração:
+  minipaas user add [-role viewer|deployer|admin] <nome>   cria (ou troca) o token de um usuário
+  minipaas user list
+  minipaas user rm <nome>
+  minipaas whoami
+  minipaas rotate-key                        troca a chave mestra (ou a senha, no modo travado)
+
+Bancos de dados (postgres, mysql, redis), com volume e senha próprios:
+  minipaas db create [-public] [-port n] <tipo> <nome>
+  minipaas db list
+  minipaas db info [-reveal] <nome>          endereços de conexão
+  minipaas db link [-as VAR] <app> <nome>    injeta a URL do banco no app
+  minipaas db unlink <app> <nome>
+  minipaas db rm [-delete-data] [-force] <nome>
+
+Backups (alvo = nome do app, ou db:<nome do banco>):
+  minipaas backup run [-live] <alvo>
+  minipaas backup list <alvo>
+  minipaas backup restore <alvo> <arquivo>
+  minipaas backup schedule [-every 24h] [-keep 7] [-live] [-off] <alvo>
+
 Repositório privado (token guardado cifrado; pergunta sem mostrar na tela):
   minipaas git-auth set <nome>
   minipaas git-auth rm <nome>
+  minipaas git-auth deploy-key <nome>        gera uma chave SSH para o repositório (alternativa ao token)
+  minipaas git-auth show-key <nome>
+  minipaas git-auth rm-key <nome>
 
   minipaas unlock     destrava um servidor iniciado com -locked
 
@@ -84,6 +115,28 @@ func main() {
 		err = cmdEnv(args)
 	case "git-auth":
 		err = cmdGitAuth(args)
+	case "user", "users":
+		err = cmdUser(args)
+	case "whoami":
+		err = cmdWhoami()
+	case "rotate-key":
+		err = cmdRotateKey()
+	case "db":
+		err = cmdDB(args)
+	case "backup":
+		err = cmdBackup(args)
+	case "releases":
+		err = cmdReleases(args)
+	case "rollback":
+		err = cmdRollback(args)
+	case "limits":
+		err = cmdLimits(args)
+	case "scale":
+		err = cmdScale(args)
+	case "ports":
+		err = cmdPorts()
+	case "webhook":
+		err = cmdWebhook(args)
 	case "domain", "domains":
 		err = cmdDomain(args)
 	case "version":
@@ -316,7 +369,7 @@ func envList(name string, reveal bool) error {
 }
 
 func cmdGitAuth(args []string) error {
-	const use = "uso: minipaas git-auth <set|rm> <nome>"
+	const use = "uso: minipaas git-auth <set|rm|deploy-key|show-key|rm-key> <nome>"
 	if len(args) != 2 {
 		return errors.New(use)
 	}
@@ -344,6 +397,38 @@ func cmdGitAuth(args []string) error {
 		}
 		resp.Body.Close()
 		fmt.Printf("token de %s removido\n", name)
+		return nil
+	case "deploy-key", "show-key":
+		method, body := "GET", any(nil)
+		if sub == "deploy-key" {
+			method, body = "POST", map[string]string{}
+		}
+		resp, err := call(method, appPath(name, "/deploy-key"), body)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		var res struct {
+			PublicKey string `json:"public_key"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+			return err
+		}
+		if sub == "show-key" {
+			fmt.Println(res.PublicKey)
+			return nil
+		}
+		fmt.Printf("Deploy key de %s gerada. No GitHub: repositório > Settings > Deploy keys > Add deploy key\n\n  %s\n\n", name, res.PublicKey)
+		fmt.Println("Cole a linha acima (é a chave PÚBLICA; a privada fica cifrada no servidor) e deixe \"Allow write access\" desmarcado.")
+		fmt.Printf("Depois faça o deploy com a URL SSH: minipaas deploy %s git@github.com:usuario/repo.git\n", name)
+		return nil
+	case "rm-key":
+		resp, err := call("DELETE", appPath(name, "/deploy-key"), nil)
+		if err != nil {
+			return err
+		}
+		resp.Body.Close()
+		fmt.Printf("deploy key de %s removida do servidor (apague-a também no GitHub)\n", name)
 		return nil
 	}
 	return errors.New(use)
@@ -410,15 +495,20 @@ func cmdApps() error {
 		return nil
 	}
 	tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "NOME\tSTATUS\tSTACK\tCOMMIT\tTOKEN GIT\tURL\tDEPLOY")
+	fmt.Fprintln(tw, "NOME\tSTATUS\tSTACK\tCOMMIT\tACESSO GIT\tURL\tDEPLOY")
 	for _, a := range apps {
 		when := "-"
 		if !a.DeployedAt.IsZero() {
 			when = a.DeployedAt.Local().Format("02/01 15:04")
 		}
 		repo := "-"
-		if a.HasToken {
-			repo = "sim"
+		switch {
+		case a.HasToken && a.HasDeployKey:
+			repo = "token+chave"
+		case a.HasToken:
+			repo = "token"
+		case a.HasDeployKey:
+			repo = "chave ssh"
 		}
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", a.Name, a.Status, dash(a.Kind), dash(a.Commit), repo, a.URL, when)
 	}
@@ -442,21 +532,194 @@ func cmdLogs(args []string) error {
 	fs := flag.NewFlagSet("logs", flag.ExitOnError)
 	followLogs := fs.Bool("f", false, "acompanha os logs em tempo real")
 	tail := fs.Int("tail", 100, "quantas linhas do fim mostrar")
+	replica := fs.Int("replica", 1, "de qual réplica mostrar")
+	deployLog := fs.Bool("deploy", false, "mostra o log do último deploy em vez dos logs do app")
 	fs.Parse(args)
 	if fs.NArg() != 1 {
-		return errors.New("uso: minipaas logs [-f] [-tail n] <nome>")
+		return errors.New("uso: minipaas logs [-f] [-tail n] [-replica n] [-deploy] <nome>")
 	}
-	q := url.Values{"tail": {fmt.Sprint(*tail)}}
-	if *followLogs {
-		q.Set("follow", "1")
+	path := appPath(fs.Arg(0), "/deploy-log")
+	if !*deployLog {
+		q := url.Values{"tail": {fmt.Sprint(*tail)}, "replica": {fmt.Sprint(*replica)}}
+		if *followLogs {
+			q.Set("follow", "1")
+		}
+		path = appPath(fs.Arg(0), "/logs?"+q.Encode())
 	}
-	resp, err := call("GET", appPath(fs.Arg(0), "/logs?"+q.Encode()), nil)
+	resp, err := call("GET", path, nil)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
 	_, err = io.Copy(os.Stdout, resp.Body)
 	return err
+}
+
+func cmdReleases(args []string) error {
+	if len(args) != 1 {
+		return errors.New("uso: minipaas releases <nome>")
+	}
+	resp, err := call("GET", appPath(args[0], "/releases"), nil)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	var list []api.ReleaseView
+	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
+		return err
+	}
+	if len(list) == 0 {
+		fmt.Printf("%s ainda não tem versões guardadas\n", args[0])
+		return nil
+	}
+	tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "VERSÃO\tCOMMIT\tDEPLOY\t")
+	for i := len(list) - 1; i >= 0; i-- {
+		r := list[i]
+		mark := ""
+		if r.Current {
+			mark = "<- no ar"
+		}
+		fmt.Fprintf(tw, "v%d\t%s\t%s\t%s\n", r.Version, dash(r.Commit), r.At.Local().Format("02/01 15:04"), mark)
+	}
+	return tw.Flush()
+}
+
+func cmdRollback(args []string) error {
+	if len(args) < 1 || len(args) > 2 {
+		return errors.New("uso: minipaas rollback <nome> [versão]")
+	}
+	version := 0
+	if len(args) == 2 {
+		v, err := strconv.Atoi(strings.TrimPrefix(args[1], "v"))
+		if err != nil || v < 1 {
+			return fmt.Errorf("versão inválida: %q", args[1])
+		}
+		version = v
+	}
+	resp, err := call("POST", appPath(args[0], "/rollback"), map[string]int{"version": version})
+	if err != nil {
+		return err
+	}
+	return follow(resp, "o rollback")
+}
+
+func cmdLimits(args []string) error {
+	fs := flag.NewFlagSet("limits", flag.ExitOnError)
+	memory := fs.String("memory", "", "limite de memória, ex.: 256m, 1g (0 tira o limite)")
+	cpus := fs.String("cpus", "", "limite de CPU em núcleos, ex.: 0.5, 2 (0 tira o limite)")
+	fs.Parse(args)
+	if fs.NArg() != 1 {
+		return errors.New("uso: minipaas limits [-memory 512m] [-cpus 0.5] <nome>")
+	}
+	name := fs.Arg(0)
+	var change api.Limits
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "memory":
+			change.Memory = memory
+		case "cpus":
+			change.CPUs = cpus
+		}
+	})
+	if change.Memory == nil && change.CPUs == nil {
+		resp, err := call("GET", appPath(name, "/limits"), nil)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		var cur api.Limits
+		if err := json.NewDecoder(resp.Body).Decode(&cur); err != nil {
+			return err
+		}
+		show := func(p *string) string {
+			if p == nil || *p == "" {
+				return "sem limite"
+			}
+			return *p
+		}
+		fmt.Printf("memória:  %s\nCPU:      %s\nréplicas: %d\n", show(cur.Memory), show(cur.CPUs), cur.Replicas)
+		return nil
+	}
+	resp, err := call("POST", appPath(name, "/limits"), change)
+	if err != nil {
+		return err
+	}
+	return follow(resp, "a alteração dos limites")
+}
+
+func cmdScale(args []string) error {
+	if len(args) != 2 {
+		return errors.New("uso: minipaas scale <nome> <réplicas>")
+	}
+	n, err := strconv.Atoi(args[1])
+	if err != nil {
+		return fmt.Errorf("número de réplicas inválido: %q", args[1])
+	}
+	resp, err := call("POST", appPath(args[0], "/scale"), map[string]int{"replicas": n})
+	if err != nil {
+		return err
+	}
+	return follow(resp, "a mudança de réplicas")
+}
+
+func cmdPorts() error {
+	resp, err := call("GET", "/api/ports", nil)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	var rows []api.PortRow
+	if err := json.NewDecoder(resp.Body).Decode(&rows); err != nil {
+		return err
+	}
+	if warn := resp.Header.Get("X-Minipaas-Warning"); warn != "" {
+		fmt.Println("aviso:", warn)
+	}
+	tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "PORTA\tENDEREÇO\tALCANCE\tDONO")
+	exposed := 0
+	for _, r := range rows {
+		if r.Scope == "exposta" {
+			exposed++
+		}
+		fmt.Fprintf(tw, "%d\t%s\t%s\t%s\n", r.Port, r.Address, r.Scope, dash(r.Owner))
+	}
+	tw.Flush()
+	fmt.Printf("\n%d porta(s) em escuta, %d exposta(s) além da própria máquina.\n", len(rows), exposed)
+	fmt.Println("\"exposta\" = o programa aceita conexões de fora; se chegam ou não depende do firewall da máquina e do provedor.")
+	return nil
+}
+
+func cmdWebhook(args []string) error {
+	if len(args) != 2 {
+		return errors.New("uso: minipaas webhook <enable|disable> <nome>")
+	}
+	switch sub, name := args[0], args[1]; sub {
+	case "enable":
+		resp, err := call("POST", appPath(name, "/webhook"), map[string]string{})
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		var info api.WebhookInfo
+		if err := json.NewDecoder(resp.Body).Decode(&info); err != nil {
+			return err
+		}
+		fmt.Printf("Webhook ligado para %s. No GitHub: Settings > Webhooks > Add webhook\n\n", name)
+		fmt.Printf("  Payload URL:   %s\n  Content type:  application/json\n  Secret:        %s\n  Events:        Just the push event\n\n", info.URL, info.Secret)
+		fmt.Println("O segredo aparece só agora; para trocar, rode o comando de novo. O GitHub precisa alcançar essa URL pela internet.")
+		return nil
+	case "disable":
+		resp, err := call("DELETE", appPath(name, "/webhook"), nil)
+		if err != nil {
+			return err
+		}
+		resp.Body.Close()
+		fmt.Printf("webhook de %s desligado\n", name)
+		return nil
+	}
+	return errors.New("uso: minipaas webhook <enable|disable> <nome>")
 }
 
 func cmdRm(args []string) error {

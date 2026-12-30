@@ -15,6 +15,27 @@ type Volume struct {
 	Path string `json:"path"`
 }
 
+type Instance struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	HostPort int    `json:"host_port"`
+}
+
+type Schedule struct {
+	Every string    `json:"every"`
+	Keep  int       `json:"keep"`
+	Live  bool      `json:"live,omitempty"`
+	Last  time.Time `json:"last,omitempty"`
+}
+
+type Release struct {
+	Version int       `json:"version"`
+	Image   string    `json:"image"`
+	Commit  string    `json:"commit"`
+	Kind    string    `json:"kind,omitempty"`
+	At      time.Time `json:"at"`
+}
+
 type App struct {
 	Name          string            `json:"name"`
 	Repo          string            `json:"repo"`
@@ -23,6 +44,15 @@ type App struct {
 	EnvEnc        string            `json:"env_enc,omitempty"`
 	LegacyEnv     map[string]string `json:"env,omitempty"`
 	GitAuthEnc    string            `json:"git_auth_enc,omitempty"`
+	DeployKeyEnc  string            `json:"deploy_key_enc,omitempty"`
+	DeployKeyPub  string            `json:"deploy_key_pub,omitempty"`
+	Backup        *Schedule         `json:"backup,omitempty"`
+	Replicas      int               `json:"replicas,omitempty"`
+	Extra         []Instance        `json:"extra,omitempty"`
+	Memory        string            `json:"memory,omitempty"`
+	CPUs          string            `json:"cpus,omitempty"`
+	Releases      []Release         `json:"releases,omitempty"`
+	WebhookEnc    string            `json:"webhook_enc,omitempty"`
 	Domains       []string          `json:"domains,omitempty"`
 	Volumes       []Volume          `json:"volumes,omitempty"`
 	Kind          string            `json:"kind,omitempty"`

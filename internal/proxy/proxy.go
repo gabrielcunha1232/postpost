@@ -9,15 +9,24 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 type Proxy struct {
 	domain     string
 	trustProxy bool
 
+	HookPath string
+	Hook     http.Handler
+
 	mu      sync.RWMutex
 	routes  map[string]*httputil.ReverseProxy
 	domains map[string]string
+}
+
+func (p *Proxy) AppFor(host string) string {
+	app, _ := p.lookup(host)
+	return app
 }
 
 func New(domain string, trustProxy bool) *Proxy {
@@ -29,11 +38,18 @@ func New(domain string, trustProxy bool) *Proxy {
 	}
 }
 
-func (p *Proxy) Set(app string, hostPort int) {
-	target := &url.URL{Scheme: "http", Host: fmt.Sprintf("127.0.0.1:%d", hostPort)}
+func (p *Proxy) Set(app string, hostPorts ...int) {
+	if len(hostPorts) == 0 {
+		return
+	}
+	targets := make([]*url.URL, len(hostPorts))
+	for i, port := range hostPorts {
+		targets[i] = &url.URL{Scheme: "http", Host: fmt.Sprintf("127.0.0.1:%d", port)}
+	}
+	var next atomic.Uint64
 	rp := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
-			pr.SetURL(target)
+			pr.SetURL(targets[next.Add(1)%uint64(len(targets))])
 			if p.trustProxy {
 				pr.Out.Header["X-Forwarded-For"] = pr.In.Header["X-Forwarded-For"]
 			}
@@ -108,6 +124,8 @@ func (p *Proxy) Serves(host string) bool {
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	app, rp := p.lookup(r.Host)
 	switch {
+	case p.Hook != nil && app != "" && r.URL.Path == p.HookPath:
+		p.Hook.ServeHTTP(w, r)
 	case rp != nil:
 		rp.ServeHTTP(w, r)
 	case app != "":

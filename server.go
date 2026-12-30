@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -18,11 +19,15 @@ import (
 	"golang.org/x/crypto/acme/autocert"
 
 	"minipaas/internal/api"
+	"minipaas/internal/backup"
+	"minipaas/internal/dbs"
 	"minipaas/internal/deploy"
 	"minipaas/internal/docker"
 	"minipaas/internal/proxy"
+	"minipaas/internal/rotate"
 	"minipaas/internal/secrets"
 	"minipaas/internal/store"
+	"minipaas/internal/users"
 )
 
 func defaultDataDir() string {
@@ -95,11 +100,13 @@ func runServer(args []string) error {
 	}
 
 	box := &secrets.Box{}
+	keyMode := rotate.ModeFile
 	lockPath := filepath.Join(*dataDir, "lock.json")
 	apiLockFile := ""
 	switch {
 	case *locked:
 		apiLockFile = lockPath
+		keyMode = rotate.ModeLocked
 		log.Print(`modo travado: deploys e variáveis ficam bloqueados até "minipaas unlock" (os apps no ar seguem atendendo)`)
 	case secrets.Initialized(lockPath):
 		return fmt.Errorf("os dados em %s foram cifrados no modo travado; inicie com -locked", *dataDir)
@@ -111,6 +118,7 @@ func runServer(args []string) error {
 		if err := box.SetKey(key); err != nil {
 			return err
 		}
+		keyMode = rotate.ModeEnv
 		log.Print("chave mestra: variável MINIPAAS_MASTER_KEY")
 	default:
 		key, created, err := secrets.LoadOrCreateKey(*keyFile)
@@ -127,8 +135,12 @@ func runServer(args []string) error {
 		}
 	}
 
+	const network = "minipaas"
+	if err := docker.NetworkEnsure(ctx, network); err != nil {
+		return fmt.Errorf("criando a rede interna do Docker: %w", err)
+	}
 	px := proxy.New(*domain, *trustProxy)
-	dp := &deploy.Deployer{Store: st, Proxy: px, Secrets: box, DataDir: *dataDir, BaseDomain: *domain}
+	dp := &deploy.Deployer{Store: st, Proxy: px, Secrets: box, DataDir: *dataDir, BaseDomain: *domain, Network: network}
 	dp.MigrateLegacy(logf)
 
 	dp.Reconcile(ctx, func(f string, a ...any) { log.Printf("reconcile: "+f, a...) })
@@ -156,14 +168,58 @@ func runServer(args []string) error {
 		}
 		return hostURL(name + "." + *domain)
 	}
+	dbTable, err := store.OpenTable[store.DB](filepath.Join(*dataDir, "dbs.json"))
+	if err != nil {
+		return fmt.Errorf("abrindo o estado dos bancos: %w", err)
+	}
+	dbm := &dbs.Manager{Store: dbTable, Secrets: box, Deployer: dp, Network: network}
+	dbm.Reconcile(ctx, func(f string, a ...any) { log.Printf("reconcile: "+f, a...) })
+	bkm := &backup.Manager{Dir: filepath.Join(*dataDir, "backups"), Apps: st, DBs: dbm, Deployer: dp}
+	go func() {
+		ticker := time.NewTicker(time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				bkm.Tick(ctx, logf)
+			}
+		}
+	}()
+
+	rot := &rotate.Rotator{Box: box, Deployer: dp, DBs: dbm, Mode: keyMode, KeyFile: *keyFile, LockFile: lockPath}
+	if resumed, err := rot.Resume(); err != nil {
+		return fmt.Errorf("concluindo a troca de chave mestra interrompida: %w", err)
+	} else if resumed {
+		log.Print("troca de chave mestra interrompida foi concluída")
+	}
+	if keyMode == rotate.ModeLocked && rot.Pending() {
+		log.Print(`AVISO: há uma troca de senha interrompida; depois de destravar, rode "minipaas rotate-key" com a senha antiga e a nova`)
+	}
+	userTable, err := store.OpenTable[users.User](filepath.Join(*dataDir, "users.json"))
+	if err != nil {
+		return fmt.Errorf("abrindo os usuários: %w", err)
+	}
+
+	ownPorts := map[int]string{}
+	for label, addr := range map[string]string{"minipaas: API de controle": *apiAddr, "minipaas: proxy HTTP dos apps": *proxyAddr, "minipaas: proxy HTTPS dos apps": *httpsAddr} {
+		if _, p, err := net.SplitHostPort(addr); err == nil {
+			if n, err := strconv.Atoi(p); err == nil {
+				ownPorts[n] = label
+			}
+		}
+	}
 	apiSrv := &api.Server{
-		Store: st, Deployer: dp, Secrets: box, Token: token, AppURL: appURL, DomainURL: hostURL,
+		Store: st, Deployer: dp, Secrets: box, Token: token, AppURL: appURL, DomainURL: hostURL, AppForHost: px.AppFor, OwnPorts: ownPorts, DBs: dbm, Backups: bkm, Users: &users.Manager{Store: userTable}, Rotator: rot,
 		LockFile: apiLockFile,
 		OnUnlock: func() {
 			log.Print("servidor destravado")
 			dp.MigrateLegacy(logf)
 		},
 	}
+
+	px.HookPath, px.Hook = api.HookPath, http.HandlerFunc(apiSrv.Webhook)
 
 	apiHTTP := &http.Server{Addr: *apiAddr, Handler: apiSrv.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	proxyHTTP := &http.Server{Addr: *proxyAddr, Handler: px, ReadHeaderTimeout: 10 * time.Second}

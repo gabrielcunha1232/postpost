@@ -143,6 +143,21 @@ comando, na URL nem no `.git/config` do clone. Só funciona com URLs
 `https://` (clone por SSH com deploy key ainda não é suportado). Sem
 token, o `git` usa as credenciais que a própria máquina tiver.
 
+### Alternativa: deploy key SSH
+
+Em vez de um token (que costuma dar acesso a vários repositórios), o
+minipaas pode gerar um par de chaves SSH exclusivo do app:
+
+```
+minipaas git-auth deploy-key loja     # mostra a chave pública
+```
+
+Cadastre a chave pública no GitHub (repositório > Settings > Deploy
+keys, sem acesso de escrita) e use a URL SSH no deploy:
+`minipaas deploy loja git@github.com:usuario/repo.git`. A chave privada
+fica cifrada no servidor e dá acesso de leitura a esse único
+repositório.
+
 ## Em uma VPS
 
 O mesmo binário é servidor e cliente. Na VPS roda o `minipaas server`;
@@ -252,6 +267,141 @@ Na sua máquina: `MINIPAAS_API=https://paas.exemplo.com:8443` e o mesmo
 `MINIPAAS_TOKEN`. Fora do loopback o servidor se recusa a iniciar sem
 token (mínimo 24 caracteres) e avisa se estiver sem TLS.
 
+## Histórico e rollback
+
+Cada deploy que dá certo vira uma versão (`v1`, `v2`...). As 5 mais
+recentes ficam guardadas, com a imagem pronta — voltar não refaz o build.
+
+```
+minipaas releases loja
+minipaas rollback loja        # volta para a versão anterior
+minipaas rollback loja 3      # volta para a v3
+```
+
+O rollback troca só o código: variáveis de ambiente, volumes e bancos
+continuam como estão. Se a versão antiga não subir, a atual segue no ar.
+
+`minipaas logs -deploy loja` mostra a saída do último deploy (útil
+quando ele foi disparado por webhook e ninguém estava olhando).
+
+## Limites e réplicas
+
+```
+minipaas limits -memory 512m -cpus 0.5 loja   # 0 tira o limite
+minipaas limits loja                          # mostra os atuais
+minipaas scale loja 3                         # 3 containers; o proxy alterna entre eles
+minipaas logs -replica 2 loja
+```
+
+Sem limite, um app com vazamento de memória derruba a VPS inteira; com
+limite, só ele é reiniciado. Réplicas servem para aguentar mais carga e
+para o app continuar respondendo se um container cair. Apps com volume
+ficam em 1 réplica (várias gravando no mesmo arquivo corrompem dados) —
+o estado compartilhado deve ir para um banco.
+
+## Deploy automático a cada push (webhook)
+
+```
+minipaas webhook enable loja
+```
+
+O comando mostra uma URL e um segredo para cadastrar no GitHub
+(Settings > Webhooks, tipo `application/json`, só o evento push). A
+partir daí, cada push na branch do app dispara um deploy. O minipaas só
+aceita chamadas assinadas com o segredo; pushes em outras branches são
+ignorados. O GitHub precisa alcançar a URL — ou seja, funciona na VPS,
+não em `localhost`.
+
+## Bancos de dados
+
+```
+minipaas db create postgres dados     # também: mysql, redis
+minipaas db link loja dados           # injeta DATABASE_URL no app e reinicia
+minipaas db list
+minipaas db info -reveal dados        # endereços com a senha
+minipaas db unlink loja dados
+minipaas db rm dados                  # mantém os dados; -delete-data apaga
+```
+
+Cada banco é um container com volume próprio e senha gerada (cifrada
+com a chave mestra). Os apps falam com ele por uma rede interna do
+Docker, pelo nome `minipaas-db-<nome>` — esse tráfego não passa pela
+internet. `link` grava a URL completa em `DATABASE_URL` (`REDIS_URL`
+para redis; `-as OUTRA_VAR` troca o nome).
+
+A porta do banco no servidor fica só em `127.0.0.1`. Para acessar da sua
+máquina (DBeaver, psql), use um túnel SSH — `db info` mostra o comando.
+`db create -public` abre a porta para fora; evite: banco exposto na
+internet é alvo constante de ataques de senha.
+
+## Backups
+
+O alvo é o nome de um app (copia os volumes dele) ou `db:<banco>`.
+
+```
+minipaas backup run db:dados
+minipaas backup run loja               # para o app durante a cópia; -live não para
+minipaas backup list db:dados
+minipaas backup restore db:dados 20261230-170156.sql.gz
+minipaas backup schedule -every 24h -keep 7 db:dados
+minipaas backup schedule -off db:dados
+```
+
+Os arquivos ficam em `<dados>/backups/`. Restaurar **substitui** o
+conteúdo atual pelo do arquivo. Dois cuidados:
+
+- os backups não são cifrados e ficam no mesmo disco: copie-os para fora
+  da VPS (rsync, bucket), senão perder o servidor é perder tudo;
+- um backup só vale depois de testado: restaure um de vez em quando.
+
+## Portas abertas
+
+```
+minipaas ports
+```
+
+Lista o que está em escuta no servidor, quem é o dono (o próprio
+minipaas, um container, outro processo) e o alcance: `local` só aceita
+conexões da própria máquina; `exposta` aceita de fora — se chegam ou
+não depende do firewall. O esperado em uma VPS é ver expostas apenas
+22 (SSH), 80 e 443.
+
+## Usuários e permissões
+
+Sem usuários, o acesso é pelo `MINIPAAS_TOKEN` do servidor (admin
+total). Para dar acesso a outras pessoas sem entregar esse token:
+
+```
+minipaas user add -role deployer maria   # mostra o token dela, uma única vez
+minipaas user list
+minipaas user rm maria
+minipaas whoami
+```
+
+| Papel      | Pode                                                               |
+|------------|--------------------------------------------------------------------|
+| `viewer`   | consultar apps, logs, versões, portas (segredos sempre mascarados) |
+| `deployer` | o anterior + deploy, rollback, variáveis, limites, réplicas, backup |
+| `admin`    | tudo: remover, revelar segredos, bancos, domínios, usuários, chave  |
+
+Cada pessoa usa o próprio token em `MINIPAAS_TOKEN`. O servidor guarda
+só o hash. Os papéis evitam acidentes e limitam o estrago de um token
+vazado, mas não isolam um `deployer` mal-intencionado: quem pode
+implantar código pode fazer esse código ler as variáveis do app.
+
+## Trocar a chave mestra
+
+```
+minipaas rotate-key
+```
+
+Gera uma chave nova, recifra tudo (variáveis, tokens, senhas de banco,
+deploy keys) e substitui o arquivo de chave. Faça isso se a chave pode
+ter vazado ou quando alguém com acesso a ela sai do time — e refaça a
+cópia de segurança, porque a antiga deixa de servir. No modo travado, o
+comando troca a senha. Se o servidor cair no meio, a troca é concluída
+sozinha na próxima inicialização.
+
 ## O contrato com o app
 
 - Ele precisa escutar HTTP na porta da variável `PORT` (padrão 8080,
@@ -286,32 +436,40 @@ Se qualquer passo falhar, a versão anterior continua no ar.
 
 | Caminho                   | Papel                                              |
 |---------------------------|----------------------------------------------------|
-| `main.go`                 | CLI (cliente da API)                               |
+| `main.go`, `cli_*.go`     | CLI (cliente da API)                               |
 | `server.go`               | sobe API + proxy, reconcilia o estado ao iniciar   |
 | `deploy/`                 | unit do systemd e exemplo de configuração da VPS   |
 | `build.ps1`               | gera os binários Windows e Linux                   |
-| `internal/deploy`         | o pipeline de deploy                               |
+| `internal/deploy`         | pipeline de deploy, versões, réplicas, webhooks    |
 | `internal/builder`        | detecção de stack e geração de Dockerfile          |
 | `internal/docker`         | casca sobre a CLI do Docker                        |
 | `internal/proxy`          | proxy reverso com roteamento por `Host`            |
-| `internal/api`            | API HTTP de controle                               |
+| `internal/api`            | API HTTP de controle e checagem de permissões      |
+| `internal/dbs`            | bancos de dados gerenciados                        |
+| `internal/backup`         | backups, restauração e agendamento                 |
+| `internal/ports`          | leitura das portas em escuta no sistema            |
+| `internal/users`          | usuários, papéis e tokens                          |
+| `internal/rotate`         | troca da chave mestra                              |
 | `internal/envfile`        | leitura de arquivos `.env`                         |
-| `internal/secrets`        | cifra das variáveis de ambiente e chave mestra     |
-| `internal/store`          | estado em `apps.json`                              |
+| `internal/secrets`        | cifra dos segredos e chave mestra                  |
+| `internal/store`          | estado em arquivos JSON (`apps`, `dbs`, `users`)   |
 
 ## Segurança
 
 - A API fica em `127.0.0.1` por padrão, recusa requisições vindas de
-  páginas web e nunca devolve variáveis de ambiente na listagem de apps.
-- Segredos ficam cifrados em disco (veja acima).
+  páginas web e nunca devolve segredos na listagem de apps.
+- Segredos (variáveis, tokens, senhas de banco, deploy keys) ficam
+  cifrados em disco; tokens de usuário, só como hash.
+- Bancos e containers publicam portas apenas em `127.0.0.1`, salvo
+  pedido explícito (`db create -public`).
+- Backups não são cifrados: proteja a pasta e as cópias externas.
 - Fazer deploy de um repositório é executar o código dele: só implante
   o que você confia.
 
 ## Ideias para evoluir
 
-- webhook do GitHub para deploy a cada push
-- limites de CPU/memória e mais de uma réplica por app
-- backup agendado dos volumes e bancos de dados gerenciados
-- histórico de deploys e `rollback`
-- rotação da chave mestra e usuários com permissões diferentes
-- deploy key SSH para repositórios privados
+- envio automático dos backups para fora do servidor (S3, rsync)
+- backups cifrados
+- painel web
+- métricas de uso (CPU, memória, requisições) por app
+- deploy sem queda para apps com volume

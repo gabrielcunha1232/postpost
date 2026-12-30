@@ -47,19 +47,36 @@ func Build(ctx context.Context, out io.Writer, contextDir, dockerfile, tag strin
 }
 
 type RunOptions struct {
-	Name    string
-	Image   string
-	Port    int
-	Env     map[string]string
-	Labels  map[string]string
-	Volumes map[string]string
+	Name        string
+	Image       string
+	Port        int
+	Env         map[string]string
+	Labels      map[string]string
+	Volumes     map[string]string
+	Memory      string
+	CPUs        string
+	Network     string
+	Alias       string
+	PublishAddr string
+	PublishPort int
+	Cmd         []string
 }
 
 func Run(ctx context.Context, o RunOptions) (string, error) {
 	args := []string{"run", "-d",
 		"--name", o.Name,
 		"--restart", "unless-stopped",
-		"-p", fmt.Sprintf("127.0.0.1::%d", o.Port),
+	}
+	addr, hostPort := o.PublishAddr, ""
+	if addr == "" {
+		addr = "127.0.0.1"
+	}
+	if o.PublishPort > 0 {
+		hostPort = strconv.Itoa(o.PublishPort)
+	}
+	args = append(args, "-p", fmt.Sprintf("%s:%s:%d", addr, hostPort, o.Port))
+	if o.Alias != "" {
+		args = append(args, "--network-alias", o.Alias)
 	}
 	for _, k := range sortedKeys(o.Labels) {
 		args = append(args, "--label", k+"="+o.Labels[k])
@@ -67,10 +84,20 @@ func Run(ctx context.Context, o RunOptions) (string, error) {
 	for _, k := range sortedKeys(o.Env) {
 		args = append(args, "-e", k+"="+o.Env[k])
 	}
+	if o.Memory != "" {
+		args = append(args, "--memory", o.Memory)
+	}
+	if o.CPUs != "" {
+		args = append(args, "--cpus", o.CPUs)
+	}
+	if o.Network != "" {
+		args = append(args, "--network", o.Network)
+	}
 	for _, name := range sortedKeys(o.Volumes) {
 		args = append(args, "-v", name+":"+o.Volumes[name])
 	}
 	args = append(args, o.Image)
+	args = append(args, o.Cmd...)
 	return output(ctx, args...)
 }
 
@@ -171,6 +198,86 @@ func ImageVolumes(ctx context.Context, image string) []string {
 		return nil
 	}
 	return strings.Fields(out)
+}
+
+func Exec(ctx context.Context, container string, stdin io.Reader, stdout io.Writer, args ...string) error {
+	full := []string{"exec"}
+	if stdin != nil {
+		full = append(full, "-i")
+	}
+	var stderr bytes.Buffer
+	cmd := exec.CommandContext(ctx, "docker", append(append(full, container), args...)...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
+	}
+	return nil
+}
+
+func VolumeTar(ctx context.Context, volume string, w io.Writer) error {
+	var stderr bytes.Buffer
+	cmd := exec.CommandContext(ctx, "docker", "run", "--rm", "-v", volume+":/src:ro", helperImage, "tar", "-czf", "-", "-C", "/src", ".")
+	cmd.Stdout, cmd.Stderr = w, &stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("lendo o volume %s: %w: %s", volume, err, strings.TrimSpace(stderr.String()))
+	}
+	return nil
+}
+
+func VolumeUntar(ctx context.Context, volume string, r io.Reader) error {
+	var stderr bytes.Buffer
+	cmd := exec.CommandContext(ctx, "docker", "run", "--rm", "-i", "-v", volume+":/dst", helperImage, "sh", "-c",
+		"find /dst -mindepth 1 -maxdepth 1 -exec rm -rf {} + && tar -xzf - -C /dst")
+	cmd.Stdin, cmd.Stderr = r, &stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("gravando no volume %s: %w: %s", volume, err, strings.TrimSpace(stderr.String()))
+	}
+	return nil
+}
+
+func NetworkEnsure(ctx context.Context, name string) error {
+	if _, err := output(ctx, "network", "inspect", "-f", "{{.Name}}", name); err == nil {
+		return nil
+	}
+	_, err := output(ctx, "network", "create", "--label", "minipaas.network=1", name)
+	return err
+}
+
+type Published struct {
+	Container string
+	Address   string
+	HostPort  int
+	Target    string
+}
+
+func PublishedPorts(ctx context.Context) ([]Published, error) {
+	out, err := output(ctx, "ps", "--format", "{{.Names}}\t{{.Ports}}")
+	if err != nil {
+		return nil, err
+	}
+	var list []Published
+	for _, line := range strings.Split(out, "\n") {
+		name, ports, ok := strings.Cut(line, "\t")
+		if !ok {
+			continue
+		}
+		for _, entry := range strings.Split(ports, ",") {
+			host, target, ok := strings.Cut(strings.TrimSpace(entry), "->")
+			if !ok {
+				continue
+			}
+			i := strings.LastIndex(host, ":")
+			if i < 0 {
+				continue
+			}
+			port, err := strconv.Atoi(host[i+1:])
+			if err != nil {
+				continue
+			}
+			list = append(list, Published{Container: name, Address: strings.Trim(host[:i], "[]"), HostPort: port, Target: target})
+		}
+	}
+	return list, nil
 }
 
 func RemoveImage(ctx context.Context, image string) error {

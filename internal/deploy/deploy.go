@@ -2,8 +2,10 @@ package deploy
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -15,10 +17,14 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"crypto/ed25519"
+	"encoding/pem"
+	"golang.org/x/crypto/ssh"
 	"minipaas/internal/builder"
 	"minipaas/internal/docker"
 	"minipaas/internal/envfile"
@@ -51,6 +57,7 @@ type Deployer struct {
 	Secrets       *secrets.Box
 	DataDir       string
 	BaseDomain    string
+	Network       string
 	HealthTimeout time.Duration
 
 	locks    sync.Map
@@ -141,9 +148,18 @@ func (d *Deployer) Deploy(ctx context.Context, out io.Writer, req Request) error
 	if err != nil {
 		return fail(err)
 	}
-	commit, err := clone(ctx, out, app.Repo, app.Branch, srcDir, gitAuth)
+	sshEnv, sshCleanup, err := d.sshEnv(app)
+	if err != nil {
+		return fail(err)
+	}
+	commit, err := cloneWith(ctx, out, app.Repo, app.Branch, srcDir, gitAuth, sshEnv)
+	sshCleanup()
 	if err != nil {
 		switch {
+		case isSSHRepo(app.Repo) && app.DeployKeyEnc == "":
+			err = fmt.Errorf("%w — repositório por SSH: gere uma deploy key com: minipaas git-auth deploy-key %s", err, app.Name)
+		case isSSHRepo(app.Repo):
+			err = fmt.Errorf("%w — confira se a chave pública (minipaas git-auth show-key %s) está cadastrada em Deploy keys do repositório", err, app.Name)
 		case gitAuth != "":
 			err = fmt.Errorf("%w — confira a URL e se o token guardado ainda vale e tem acesso de leitura a este repositório", err)
 		case strings.HasPrefix(app.Repo, "http"):
@@ -203,8 +219,11 @@ func (d *Deployer) Deploy(ctx context.Context, out io.Writer, req Request) error
 		}
 	}
 
+	if len(app.Releases) == 0 && prev.Image != "" {
+		app.Releases = []store.Release{{Version: 1, Image: prev.Image, Commit: prev.Commit, Kind: prev.Kind, At: prev.DeployedAt}}
+	}
 	if err := d.swap(ctx, out, &app, prev, image, appEnv, nil); err != nil {
-		if image != prev.Image {
+		if image != prev.Image && !hasRelease(app.Releases, image) {
 			_ = docker.RemoveImage(context.Background(), image)
 		}
 		return fail(err)
@@ -213,18 +232,198 @@ func (d *Deployer) Deploy(ctx context.Context, out io.Writer, req Request) error
 	app.Image = image
 	app.Commit = commit
 	app.DeployedAt = time.Now()
+	var dropped []store.Release
+	app.Releases, dropped = addRelease(app.Releases, store.Release{Image: image, Commit: commit, Kind: plan.Kind, At: app.DeployedAt})
 	if err := d.Store.Put(app); err != nil {
 		return err
 	}
 
 	if hadPrev && prev.ContainerID != "" {
 		step("Removendo o container anterior %s", prev.ContainerName)
-		_ = docker.Remove(context.Background(), prev.ContainerID)
-		if prev.Image != "" && prev.Image != image {
-			_ = docker.RemoveImage(context.Background(), prev.Image)
+		removeInstances(prev)
+	}
+	for _, old := range dropped {
+		if !hasRelease(app.Releases, old.Image) {
+			_ = docker.RemoveImage(context.Background(), old.Image)
 		}
 	}
 	return nil
+}
+
+const keepReleases = 5
+
+func hasRelease(list []store.Release, image string) bool {
+	for _, r := range list {
+		if r.Image == image {
+			return true
+		}
+	}
+	return false
+}
+
+func addRelease(list []store.Release, r store.Release) (kept, dropped []store.Release) {
+	last := 0
+	for _, old := range list {
+		if old.Version > last {
+			last = old.Version
+		}
+	}
+	if n := len(list); n > 0 && list[n-1].Image == r.Image {
+		list[n-1].At = r.At
+	} else {
+		r.Version = last + 1
+		list = append(append([]store.Release{}, list...), r)
+	}
+	if extra := len(list) - keepReleases; extra > 0 {
+		return list[extra:], list[:extra]
+	}
+	return list, nil
+}
+
+func removeInstances(app store.App) {
+	if app.ContainerID != "" {
+		_ = docker.Remove(context.Background(), app.ContainerID)
+	}
+	for _, inst := range app.Extra {
+		_ = docker.Remove(context.Background(), inst.ID)
+	}
+}
+
+func (d *Deployer) Releases(name string) (list []store.Release, current string, err error) {
+	app, found := d.Store.Get(name)
+	if !found {
+		return nil, "", ErrNotFound
+	}
+	return app.Releases, app.Image, nil
+}
+
+func (d *Deployer) Rollback(ctx context.Context, out io.Writer, name string, version int) (target store.Release, err error) {
+	_, err = d.reconfigure(ctx, out, name, "a volta de versão", func(app *store.App, env map[string]string) (map[string]string, func() error, error) {
+		if app.ContainerID == "" {
+			return nil, nil, fmt.Errorf("%s não está no ar; não há para onde voltar", name)
+		}
+		current := -1
+		for i, r := range app.Releases {
+			if r.Image == app.Image {
+				current = i
+			}
+			if version != 0 && r.Version == version {
+				target = r
+			}
+		}
+		if version == 0 {
+			if current < 1 {
+				return nil, nil, fmt.Errorf("%s não tem versão anterior guardada", name)
+			}
+			target = app.Releases[current-1]
+		}
+		if target.Image == "" {
+			return nil, nil, fmt.Errorf("%s não tem a versão v%d (veja minipaas releases %s)", name, version, name)
+		}
+		if target.Image == app.Image {
+			return nil, nil, fmt.Errorf("%s já está na versão v%d", name, target.Version)
+		}
+		app.Image, app.Commit, app.Kind = target.Image, target.Commit, target.Kind
+		return env, nil, nil
+	})
+	return target, err
+}
+
+var (
+	memoryRe = regexp.MustCompile(`^[1-9][0-9]*[kmg]$`)
+	cpusRe   = regexp.MustCompile(`^[0-9]+(\.[0-9]+)?$`)
+)
+
+func (d *Deployer) SetLimits(ctx context.Context, out io.Writer, name string, memory, cpus *string) (restarted bool, err error) {
+	return d.reconfigure(ctx, out, name, "os limites de recursos", func(app *store.App, env map[string]string) (map[string]string, func() error, error) {
+		if memory != nil {
+			m := strings.ToLower(strings.TrimSpace(*memory))
+			if m == "0" || m == "none" {
+				m = ""
+			} else if !memoryRe.MatchString(m) {
+				return nil, nil, fmt.Errorf("memória inválida %q: use algo como 256m ou 1g (ou 0 para tirar o limite)", *memory)
+			}
+			app.Memory = m
+		}
+		if cpus != nil {
+			c := strings.TrimSpace(*cpus)
+			if f, perr := strconv.ParseFloat(c, 64); c == "none" || (perr == nil && f == 0) {
+				c = ""
+			} else if !cpusRe.MatchString(c) {
+				return nil, nil, fmt.Errorf("CPU inválida %q: use algo como 0.5 ou 2 (ou 0 para tirar o limite)", *cpus)
+			}
+			app.CPUs = c
+		}
+		return env, nil, nil
+	})
+}
+
+const maxReplicas = 10
+
+func (d *Deployer) Scale(ctx context.Context, out io.Writer, name string, replicas int) (restarted bool, err error) {
+	return d.reconfigure(ctx, out, name, fmt.Sprintf("%d réplica(s)", replicas), func(app *store.App, env map[string]string) (map[string]string, func() error, error) {
+		if replicas < 1 || replicas > maxReplicas {
+			return nil, nil, fmt.Errorf("número de réplicas inválido: use de 1 a %d", maxReplicas)
+		}
+		if replicas > 1 && len(app.Volumes) > 0 {
+			return nil, nil, fmt.Errorf("%s tem volume: várias réplicas gravariam nos mesmos dados ao mesmo tempo. Apps com volume ficam em 1 réplica", name)
+		}
+		app.Replicas = replicas
+		return env, nil, nil
+	})
+}
+
+func hookContext(app string) string { return "minipaas/hook/" + app }
+
+func (d *Deployer) EnableWebhook(name string) (secret string, err error) {
+	if d.Secrets.Locked() {
+		return "", secrets.ErrLocked
+	}
+	unlock, ok := d.lock(name)
+	if !ok {
+		return "", fmt.Errorf("há um deploy de %q em andamento", name)
+	}
+	defer unlock()
+	app, found := d.Store.Get(name)
+	if !found || app.Repo == "" {
+		return "", fmt.Errorf("%s ainda não tem repositório: faça o primeiro deploy antes de ligar o webhook", name)
+	}
+	raw := make([]byte, 24)
+	if _, err := rand.Read(raw); err != nil {
+		return "", err
+	}
+	secret = hex.EncodeToString(raw)
+	if app.WebhookEnc, err = d.Secrets.SealText(hookContext(name), secret); err != nil {
+		return "", err
+	}
+	return secret, d.Store.Put(app)
+}
+
+func (d *Deployer) DisableWebhook(name string) error {
+	unlock, ok := d.lock(name)
+	if !ok {
+		return fmt.Errorf("há um deploy de %q em andamento", name)
+	}
+	defer unlock()
+	app, found := d.Store.Get(name)
+	if !found {
+		return ErrNotFound
+	}
+	app.WebhookEnc = ""
+	return d.Store.Put(app)
+}
+
+func (d *Deployer) WebhookSecret(name string) (secret string, app store.App, err error) {
+	app, found := d.Store.Get(name)
+	if !found || app.WebhookEnc == "" {
+		return "", app, ErrNotFound
+	}
+	secret, err = d.Secrets.OpenText(hookContext(name), app.WebhookEnc)
+	return secret, app, err
+}
+
+func (d *Deployer) DeployLogPath(name string) string {
+	return filepath.Join(d.DataDir, "logs", name+".deploy.log")
 }
 
 func logStep(out io.Writer, format string, a ...any) {
@@ -259,16 +458,28 @@ func (d *Deployer) swap(ctx context.Context, out io.Writer, app *store.App, prev
 			logStep(out, "aviso: %v", err)
 		}
 	}
-	var id, cname string
-	var hostPort int
 	var err error
 	if beforeStart != nil && recreate {
 		err = beforeStart()
 	}
-	if err == nil {
-		id, cname, hostPort, err = d.launch(ctx, out, app.Name, image, app.Port, env, app.Volumes)
+	want := app.Replicas
+	if want < 1 || len(app.Volumes) > 0 {
+		want = 1
+	}
+	var started []store.Instance
+	for i := 0; err == nil && i < want; i++ {
+		if want > 1 {
+			logStep(out, "Réplica %d de %d", i+1, want)
+		}
+		var inst store.Instance
+		if inst, err = d.launch(ctx, out, *app, image, env); err == nil {
+			started = append(started, inst)
+		}
 	}
 	if err != nil {
+		for _, inst := range started {
+			_ = docker.Remove(context.Background(), inst.ID)
+		}
 		if recreate {
 			logStep(out, "Religando o container anterior %s", prev.ContainerName)
 			port, rerr := d.resume(prev)
@@ -279,8 +490,16 @@ func (d *Deployer) swap(ctx context.Context, out io.Writer, app *store.App, prev
 		}
 		return err
 	}
-	d.Proxy.Set(app.Name, hostPort)
-	app.ContainerID, app.ContainerName, app.HostPort = id, cname, hostPort
+	ports := make([]int, len(started))
+	for i, inst := range started {
+		ports[i] = inst.HostPort
+	}
+	d.Proxy.Set(app.Name, ports...)
+	app.ContainerID, app.ContainerName, app.HostPort = started[0].ID, started[0].Name, started[0].HostPort
+	app.Extra = nil
+	if len(started) > 1 {
+		app.Extra = started[1:]
+	}
 	app.Status, app.LastError = "running", ""
 	return nil
 }
@@ -297,42 +516,87 @@ func (d *Deployer) resume(prev store.App) (hostPort int, err error) {
 	return hostPort, nil
 }
 
-func (d *Deployer) launch(ctx context.Context, out io.Writer, name, image string, port int, appEnv map[string]string, volumes []store.Volume) (id, cname string, hostPort int, err error) {
-	cname = fmt.Sprintf("minipaas-%s-%d", name, time.Now().UnixMilli())
-	logStep(out, "Subindo o container %s", cname)
+func (d *Deployer) WithStopped(ctx context.Context, name string, stop bool, fn func(app store.App) error) error {
+	unlock, ok := d.lock(name)
+	if !ok {
+		return fmt.Errorf("há um deploy de %q em andamento", name)
+	}
+	defer unlock()
+	app, found := d.Store.Get(name)
+	if !found {
+		return ErrNotFound
+	}
+	stopped := stop && app.ContainerID != "" && docker.Running(ctx, app.ContainerID)
+	if stopped {
+		if err := docker.Stop(ctx, app.ContainerID); err != nil {
+			return err
+		}
+	}
+	ferr := fn(app)
+	if stopped {
+		port, err := d.resume(app)
+		if err != nil {
+			return fmt.Errorf("não consegui religar %s: %w (operação: %v)", name, err, ferr)
+		}
+		app.HostPort = port
+		_ = d.Store.Put(app)
+	}
+	return ferr
+}
+
+func (d *Deployer) SetBackup(name string, sched *store.Schedule) error {
+	unlock, ok := d.lock(name)
+	if !ok {
+		return fmt.Errorf("há um deploy de %q em andamento", name)
+	}
+	defer unlock()
+	app, found := d.Store.Get(name)
+	if !found {
+		return ErrNotFound
+	}
+	app.Backup = sched
+	return d.Store.Put(app)
+}
+
+func (d *Deployer) launch(ctx context.Context, out io.Writer, app store.App, image string, appEnv map[string]string) (inst store.Instance, err error) {
+	inst.Name = fmt.Sprintf("minipaas-%s-%d", app.Name, time.Now().UnixMilli())
+	logStep(out, "Subindo o container %s", inst.Name)
 	env := map[string]string{}
 	for k, v := range appEnv {
 		env[k] = v
 	}
-	env["PORT"] = fmt.Sprint(port)
+	env["PORT"] = fmt.Sprint(app.Port)
 	mounts := map[string]string{}
-	for _, v := range volumes {
+	for _, v := range app.Volumes {
 		mounts[v.Name] = v.Path
 	}
-	id, err = docker.Run(ctx, docker.RunOptions{
-		Name:    cname,
+	inst.ID, err = docker.Run(ctx, docker.RunOptions{
+		Name:    inst.Name,
 		Image:   image,
-		Port:    port,
+		Port:    app.Port,
 		Env:     env,
-		Labels:  map[string]string{"minipaas.app": name},
+		Labels:  map[string]string{"minipaas.app": app.Name},
 		Volumes: mounts,
+		Memory:  app.Memory,
+		CPUs:    app.CPUs,
+		Network: d.Network,
 	})
 	if err != nil {
-		_ = docker.Remove(context.Background(), cname)
-		return "", "", 0, err
+		_ = docker.Remove(context.Background(), inst.Name)
+		return inst, err
 	}
-	hostPort, err = docker.HostPort(ctx, id, port)
+	inst.HostPort, err = docker.HostPort(ctx, inst.ID, app.Port)
 	if err == nil {
-		logStep(out, "Aguardando o app responder em 127.0.0.1:%d (porta %d do container)", hostPort, port)
-		err = d.waitHealthy(ctx, id, hostPort)
+		logStep(out, "Aguardando o app responder em 127.0.0.1:%d (porta %d do container)", inst.HostPort, app.Port)
+		err = d.waitHealthy(ctx, inst.ID, inst.HostPort)
 	}
 	if err != nil {
 		logStep(out, "O container novo não ficou saudável. Últimos logs:")
-		_ = docker.Logs(context.Background(), out, id, 50, false)
-		_ = docker.Remove(context.Background(), id)
-		return "", "", 0, err
+		_ = docker.Logs(context.Background(), out, inst.ID, 50, false)
+		_ = docker.Remove(context.Background(), inst.ID)
+		return inst, err
 	}
-	return id, cname, hostPort, nil
+	return inst, nil
 }
 
 func (d *Deployer) Env(name string) (map[string]string, error) {
@@ -390,7 +654,7 @@ func (d *Deployer) reconfigure(ctx context.Context, out io.Writer, name, what st
 		return false, err
 	}
 	logStep(out, "Removendo o container anterior %s", prev.ContainerName)
-	_ = docker.Remove(context.Background(), prev.ContainerID)
+	removeInstances(prev)
 	return true, nil
 }
 
@@ -457,6 +721,9 @@ func (d *Deployer) AddVolume(ctx context.Context, out io.Writer, name, mountPath
 	vol = store.Volume{Name: volumeName(name, p), Path: p}
 	seeded := false
 	restarted, err = d.reconfigure(ctx, out, name, "o volume em "+p, func(app *store.App, env map[string]string) (map[string]string, func() error, error) {
+		if app.Replicas > 1 {
+			return nil, nil, fmt.Errorf("%s tem %d réplicas: todas gravariam no mesmo volume. Reduza antes com: minipaas scale %s 1", name, app.Replicas, name)
+		}
 		for _, v := range app.Volumes {
 			if v.Path == p {
 				return nil, nil, fmt.Errorf("%s já tem um volume em %s", name, p)
@@ -553,6 +820,136 @@ func (d *Deployer) MigrateLegacy(logf func(string, ...any)) {
 }
 
 func gitContext(app string) string { return "minipaas/git/" + app }
+func sshContext(app string) string { return "minipaas/sshkey/" + app }
+
+var scpRepoRe = regexp.MustCompile(`^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:`)
+
+func isSSHRepo(repo string) bool {
+	return strings.HasPrefix(repo, "ssh://") || scpRepoRe.MatchString(repo)
+}
+
+func (d *Deployer) sshEnv(app store.App) ([]string, func(), error) {
+	noop := func() {}
+	if app.DeployKeyEnc == "" || !isSSHRepo(app.Repo) {
+		return nil, noop, nil
+	}
+	key, err := d.Secrets.OpenText(sshContext(app.Name), app.DeployKeyEnc)
+	if err != nil {
+		return nil, noop, err
+	}
+	if err := os.MkdirAll(d.DataDir, 0o755); err != nil {
+		return nil, noop, err
+	}
+	dir, err := os.MkdirTemp(d.DataDir, "ssh-")
+	if err != nil {
+		return nil, noop, err
+	}
+	cleanup := func() { _ = os.RemoveAll(dir) }
+	keyPath := filepath.Join(dir, "id")
+	if err := os.WriteFile(keyPath, []byte(key), 0o600); err != nil {
+		cleanup()
+		return nil, noop, err
+	}
+	known := filepath.Join(d.DataDir, "known_hosts")
+	cmd := fmt.Sprintf(`ssh -i "%s" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="%s"`,
+		filepath.ToSlash(keyPath), filepath.ToSlash(known))
+	return []string{"GIT_SSH_COMMAND=" + cmd}, cleanup, nil
+}
+
+func (d *Deployer) GenerateDeployKey(name string) (string, error) {
+	if !ValidName(name) {
+		return "", fmt.Errorf("nome de app inválido: %q", name)
+	}
+	if d.Secrets.Locked() {
+		return "", secrets.ErrLocked
+	}
+	unlock, ok := d.lock(name)
+	if !ok {
+		return "", fmt.Errorf("há um deploy de %q em andamento", name)
+	}
+	defer unlock()
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return "", err
+	}
+	comment := "minipaas-" + name
+	block, err := ssh.MarshalPrivateKey(priv, comment)
+	if err != nil {
+		return "", err
+	}
+	sshPub, err := ssh.NewPublicKey(pub)
+	if err != nil {
+		return "", err
+	}
+	line := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub))) + " " + comment
+	sealed, err := d.Secrets.SealText(sshContext(name), string(pem.EncodeToMemory(block)))
+	if err != nil {
+		return "", err
+	}
+	app, found := d.Store.Get(name)
+	if !found {
+		app = store.App{Name: name, Status: "new"}
+	}
+	app.DeployKeyEnc, app.DeployKeyPub = sealed, line
+	return line, d.Store.Put(app)
+}
+
+func (d *Deployer) RemoveDeployKey(name string) error {
+	unlock, ok := d.lock(name)
+	if !ok {
+		return fmt.Errorf("há um deploy de %q em andamento", name)
+	}
+	defer unlock()
+	app, found := d.Store.Get(name)
+	if !found {
+		return ErrNotFound
+	}
+	app.DeployKeyEnc, app.DeployKeyPub = "", ""
+	return d.Store.Put(app)
+}
+
+func (d *Deployer) LockAll() (func(), error) {
+	var unlocks []func()
+	release := func() {
+		for _, u := range unlocks {
+			u()
+		}
+	}
+	for _, app := range d.Store.List() {
+		u, ok := d.lock(app.Name)
+		if !ok {
+			release()
+			return nil, fmt.Errorf("há uma operação em andamento em %q; tente de novo em instantes", app.Name)
+		}
+		unlocks = append(unlocks, u)
+	}
+	return release, nil
+}
+
+func (d *Deployer) ResealAll() (int, error) {
+	n := 0
+	for _, app := range d.Store.List() {
+		var err error
+		if app.EnvEnc, err = d.Secrets.ResealEnv(app.Name, app.EnvEnc); err != nil {
+			return n, fmt.Errorf("variáveis de %s: %w", app.Name, err)
+		}
+		if app.GitAuthEnc, err = d.Secrets.Reseal(gitContext(app.Name), app.GitAuthEnc); err != nil {
+			return n, fmt.Errorf("token git de %s: %w", app.Name, err)
+		}
+		if app.WebhookEnc, err = d.Secrets.Reseal(hookContext(app.Name), app.WebhookEnc); err != nil {
+			return n, fmt.Errorf("webhook de %s: %w", app.Name, err)
+		}
+		if app.DeployKeyEnc, err = d.Secrets.Reseal(sshContext(app.Name), app.DeployKeyEnc); err != nil {
+			return n, fmt.Errorf("deploy key de %s: %w", app.Name, err)
+		}
+		if err := d.Store.Put(app); err != nil {
+			return n, err
+		}
+		n++
+	}
+	return n, nil
+}
 
 func (d *Deployer) SetGitAuth(name, token string) error {
 	if !ValidName(name) {
@@ -631,10 +1028,18 @@ func gitEnv(repo, auth string) ([]string, error) {
 }
 
 func clone(ctx context.Context, out io.Writer, repo, branch, dir, auth string) (string, error) {
+	return cloneWith(ctx, out, repo, branch, dir, auth, nil)
+}
+
+func cloneWith(ctx context.Context, out io.Writer, repo, branch, dir, auth string, extraEnv []string) (string, error) {
+	if isSSHRepo(repo) {
+		auth = ""
+	}
 	env, err := gitEnv(repo, auth)
 	if err != nil {
 		return "", err
 	}
+	env = append(env, extraEnv...)
 	if err := os.RemoveAll(dir); err != nil {
 		return "", err
 	}
@@ -706,9 +1111,18 @@ func (d *Deployer) Remove(ctx context.Context, name string, deleteVolumes bool) 
 			return nil, err
 		}
 	}
+	for _, inst := range app.Extra {
+		_ = docker.Remove(ctx, inst.ID)
+	}
 	if app.Image != "" {
 		_ = docker.RemoveImage(ctx, app.Image)
 	}
+	for _, r := range app.Releases {
+		if r.Image != app.Image {
+			_ = docker.RemoveImage(ctx, r.Image)
+		}
+	}
+	_ = os.Remove(d.DeployLogPath(name))
 	for _, v := range app.Volumes {
 		if !deleteVolumes {
 			kept = append(kept, v)
@@ -809,30 +1223,44 @@ func (d *Deployer) RemoveDomain(name, domain string) error {
 }
 
 func (d *Deployer) Reconcile(ctx context.Context, logf func(string, ...any)) {
+	revive := func(id string, port int) (int, error) {
+		if !docker.Running(ctx, id) {
+			if err := docker.Start(ctx, id); err != nil {
+				return 0, err
+			}
+		}
+		return docker.HostPort(ctx, id, port)
+	}
 	for _, app := range d.Store.List() {
 		d.Proxy.SetDomains(app.Name, app.Domains)
 		if app.ContainerID == "" {
 			continue
 		}
-		if !docker.Running(ctx, app.ContainerID) {
-			if err := docker.Start(ctx, app.ContainerID); err != nil {
-				logf("%s: não consegui iniciar o container: %v", app.Name, err)
-				app.Status = "stopped"
-				_ = d.Store.Put(app)
-				continue
-			}
-		}
-		port, err := docker.HostPort(ctx, app.ContainerID, app.Port)
+		port, err := revive(app.ContainerID, app.Port)
 		if err != nil {
-			logf("%s: não consegui ler a porta: %v", app.Name, err)
+			logf("%s: não consegui religar o container: %v", app.Name, err)
 			app.Status = "stopped"
 			_ = d.Store.Put(app)
 			continue
 		}
 		app.HostPort = port
+		ports := []int{port}
+		var extra []store.Instance
+		for _, inst := range app.Extra {
+			p, err := revive(inst.ID, app.Port)
+			if err != nil {
+				logf("%s: réplica %s perdida: %v", app.Name, inst.Name, err)
+				_ = docker.Remove(ctx, inst.ID)
+				continue
+			}
+			inst.HostPort = p
+			extra = append(extra, inst)
+			ports = append(ports, p)
+		}
+		app.Extra = extra
 		app.Status = "running"
 		_ = d.Store.Put(app)
-		d.Proxy.Set(app.Name, port)
-		logf("%s -> 127.0.0.1:%d", app.Name, port)
+		d.Proxy.Set(app.Name, ports...)
+		logf("%s -> %v", app.Name, ports)
 	}
 }
